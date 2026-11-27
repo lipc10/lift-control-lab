@@ -1,0 +1,515 @@
+diff --git a/lab/alarms.py b/lab/alarms.py
+index 315c253..34a689f 100755
+--- a/lab/alarms.py
++++ b/lab/alarms.py
+@@ -85,7 +85,7 @@ def describe(raw):
+     code, encoding = raw, 'exact'
+     # Preserve original evidence; never strip arbitrary leading nibbles.
+     aliases = {0x6B00:0xB00, 0x6620:0x620, 0xE950:0x950, 0xE952:0x952}
+-    verified_aliases = {0xE601:0x601, 0x6121:0x121}
++    verified_aliases = {0xE601:0x601, 0x6121:0x121, 0xE900:0x900}
+     if raw in verified_aliases:
+         code, encoding = verified_aliases[raw], 'field_observed_alias'
+     elif raw in aliases:
+diff --git a/lab/controller.py b/lab/controller.py
+index b91d64f..626042e 100755
+--- a/lab/controller.py
++++ b/lab/controller.py
+@@ -72,6 +72,11 @@ class Controller:
+         self.position_last_raw = None
+         self.position_connection = None
+         self.pp_no_motion = False
++        # 硬件急停（DI6 = FunIN.34）
++        self.estop_active = False
++        self.estop_active_last = False
++        self.estop_latched = False
++        self._estop_clear_pending = False
+ 
+     def _clear_position_result(self):
+         self.position_status='idle'
+@@ -84,7 +89,8 @@ class Controller:
+     async def start(self):
+         if self.config.release_enable_s:
+             self.trace.add('configuration_notice',message='release_enable_s仅保留兼容，候选实现不延时自动去使能，以免干预外部运动')
+-        self._tasks = [asyncio.create_task(self._poll_loop()),asyncio.create_task(self._watchdog())]
++        self._tasks = [asyncio.create_task(self._poll_loop()),asyncio.create_task(self._watchdog()),
++                       asyncio.create_task(self._fast_estop_loop())]
+ 
+     def _write_guard(self):
+         issued = self.epoch
+@@ -101,6 +107,53 @@ class Controller:
+         if epoch != self.epoch:
+             raise MotionCancelled('启动已被停止或新控制意图取消')
+ 
++    async def _watch_estop(self, active):
++        """硬件急停 DI6(FunIN.34)：边沿触发，停止并清空运动指令。
++
++        上升沿和下降沿都立即下发“软件急停 + 清指令”：
++        - 按下：驱动器自己会停，但总线侧仍要清掉 PP 目标/控制字；
++        - 松开：驱动器可能恢复对内部已启动定位的执行，必须抢在它动作前清掉。
++        该方法可被主轮询和快速监视任务同时调用，靠 estop_active_last 去重。
++        """
++        if active is None:
++            return
++        active = bool(active)
++        self.estop_active = active
++        if active == self.estop_active_last:
++            return
++        self.estop_active_last = active          # 先置位，避免并发重复触发
++        if active:
++            self._estop_trip()
++            await self._send_estop_clear()
++        elif self.estop_latched:
++            await self._send_estop_clear()
++
++    async def _send_estop_clear(self):
++        """软件急停(512) + 清控制字 + 撤销 JOG，不碰 P03-07 / 强制 DI。"""
++        try:
++            await self.driver.stop(True, lambda: None, global_stop=True)
++        except Exception as exc:
++            self.trace.add('estop_stop_failed', error=str(exc) or type(exc).__name__)
++        try:
++            await self.driver.clear_motion_commands()
++            self._estop_clear_pending = False
++            self.trace.add('estop_commands_cleared')
++        except Exception as exc:
++            self.trace.add('estop_clear_failed', error=str(exc) or type(exc).__name__)
++
++    def _estop_trip(self):
++        self.estop_latched = True
++        self._estop_clear_pending = True
++        self.armed = False
++        message = '设备已紧急停止（DI6）：请恢复急停开关，点击“复位设备”，再“检查 / 恢复”'
++        if self.mode or self.pending_stop:
++            self._stop_intent(emergency=True, reason='硬件急停（DI6）')
++        else:
++            self._retire_intent()
++            self.state = 'DISARMED'
++        self.fault = message
++        self.trace.add('estop_tripped', source='DI6')
++
+     def _retire_intent(self):
+         if self.intent:
+             self.closed.append(self.intent)
+@@ -185,6 +238,7 @@ class Controller:
+         async with self._sample_lock:
+             data = await self.driver.sample()
+             now = time.monotonic()
++            await self._watch_estop(data.get('estop_active'))
+             connection = self.driver.transport.epoch
+             if connection != self.transport_epoch:
+                 self.transport_epoch = connection
+@@ -217,10 +271,36 @@ class Controller:
+             self.sample,self.sample_at=data,now
+             return data
+ 
++    async def reset_estop(self):
++        """复位“设备已紧急停止”：先发软件急停并清指令，再解除锁存。
++
++        不复位不使能、不启动运动；只有随后人工“检查 / 恢复”才允许动作。
++        """
++        async with self._sequence:
++            # 点击“复位设备”即再发一次软件急停并清空指令，防止松开急停开关后
++            # 驱动器内部残留的定位继续执行。
++            await self._send_estop_clear()
++            self.mode = self.direction = self.target_cm = None
++            self.pending_stop = False
++            self.stop_notice = ''
++            self._stop_sent_epoch = None
++            self.applied_speed = 0
++            self.estop_latched = False
++            self._estop_clear_pending = False
++            self.armed = False
++            self.fault = ''
++            self.state = 'DISARMED'
++            self.trace.add('estop_reset', still_active=bool(self.sample.get('estop_active')))
++            return self.snapshot()
++
+     async def arm(self, hardware_confirmed=False):
+         async with self._sequence:
+             if self.pending_stop or self.mode is not None:
+                 raise LabError('运动中或停止未确认，不能允许控制')
++            if self.sample.get('estop_active'):
++                raise LabError('急停开关仍处于按下状态：请先恢复急停开关')
++            if self.estop_latched:
++                raise LabError('急停未复位：请先点击“复位设备”')
+             self.armed=False
+             self.epoch+=1
+             issued=self.epoch
+@@ -241,6 +321,10 @@ class Controller:
+             await self.observe()
+             if issued!=self.epoch or self.pending_stop:
+                 raise LabError('允许控制已被停止/连接变化取消')
++            if self.sample.get('estop_active'):
++                raise LabError('急停开关仍处于按下状态：请先恢复急停开关')
++            if self.estop_latched:
++                raise LabError('急停未复位：请先点击“复位设备”')
+             self.armed,self.fault,self.emergency=True,'',False
+ 
+             self.state='IDLE'
+@@ -267,16 +351,34 @@ class Controller:
+             except MotionCancelled:
+                 return not self.pending_stop
+             ack_only=self.driver.jog_context and not self._global_stop and self.sample.get('alarm_code')!=0x601
++            estop_stop=bool(self.emergency or self.estop_latched)
++            moving_now=False
+             if not ack_only:
+                 first=await self.observe()
+                 await asyncio.sleep(.06)
+                 second=await self.observe()
+-                if abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1 or abs(first['position_feedback']-second['position_feedback'])>20:
++                moving_now=(abs(first['speed_rpm'])>1 or abs(second['speed_rpm'])>1
++                            or abs(first['position_feedback']-second['position_feedback'])>20)
++                # 急停不走“等待静止”重试：驱动器自身已接管停车，卡在这里会让界面一直
++                # 停在“停止确认中”，而杆还在走。
++                if moving_now and not estop_stop:
+                     return False
+             if issued!=self.epoch:
+                 return False
+             defer_home_fault=(not ack_only and (first['alarm_code']==0x601 or second['alarm_code']==0x601))
+-            if not ack_only and not defer_home_fault:
++            if estop_stop:
++                # 急停：只清运动指令，绝不做强制 DI 使能/失能收尾。
++                # 收尾里的 P0D-18=507 会屏蔽物理急停输入并强制使能，导致急停后电机
++                # 重新上电、PP 指令续走。
++                try:
++                    await self.driver.clear_motion_commands(checkpoint)
++                    self._estop_clear_pending=False
++                    self.trace.add('estop_commands_cleared')
++                except Exception as exc:
++                    self.trace.add('estop_clear_failed', error=str(exc) or type(exc).__name__)
++                if moving_now:
++                    self.fault=(self.fault or '急停已触发')+'；急停指令已发送，但反馈仍有运动，请立即检查'
++            elif not ack_only and not defer_home_fault:
+                 try:
+                     cleaned=await self.driver.release_bus_enable(checkpoint)
+                     checkpoint()
+@@ -308,6 +410,14 @@ class Controller:
+             self.mode=self.direction=self.target_cm=None
+             self.applied_speed=0
+             self.stop_at=time.monotonic()
++            if self.estop_latched and self._estop_clear_pending:
++                # 急停后清空运动指令，确保恢复使能/松开急停后不会续走。
++                try:
++                    await self.driver.clear_motion_commands()
++                    self._estop_clear_pending=False
++                    self.trace.add('estop_commands_cleared')
++                except Exception as exc:
++                    self.trace.add('estop_clear_failed', error=str(exc) or type(exc).__name__)
+             self.state='FAULT' if self.fault else ('IDLE' if self.armed else 'DISARMED')
+             self.trace.add('stop_acknowledged' if ack_only else 'stop_confirmed')
+             return True
+@@ -583,6 +693,8 @@ class Controller:
+ 
+     async def command(self, command):
+         action=command.get('action')
++        if action=='reset_estop':
++            return await self.reset_estop()
+         if action in ('servo_p03_enable','servo_p03_disable'):
+             return await self.operator_write(action,0x0307,1 if action=='servo_p03_enable' else 0,0x0307)
+         if action in ('servo_enable','servo_disable'):
+@@ -847,6 +959,13 @@ class Controller:
+                     await self._monitor_home(data)
+                 elif self.state=='MOVING':
+                     await self._monitor_motion(data)
++                if self.estop_latched and self._estop_clear_pending and not self.pending_stop:
++                    try:
++                        await self.driver.clear_motion_commands()
++                        self._estop_clear_pending = False
++                        self.trace.add('estop_commands_cleared')
++                    except Exception as exc:
++                        self.trace.add('estop_clear_failed', error=str(exc) or type(exc).__name__)
+                 if not self.pending_stop and not getattr(self,'manual_active',False) and not self._sequence.locked():
+                     async with self._sequence:
+                         issued=self.epoch
+@@ -889,6 +1008,26 @@ class Controller:
+                         self._stop_wait_error(exc)
+             await asyncio.sleep(.05)
+ 
++    async def _fast_estop_loop(self):
++        """快速监视 DI6：主轮询 (poll_s=0.2s) 太慢，松开急停的瞬间驱动器会先恢复
++        对内部定位的执行，必须用更短的周期把 512/清指令压进去。"""
++        while not self._closed:
++            try:
++                fn = self.sample.get('di6_function')
++                logic = self.sample.get('di6_logic')
++                if fn == 34 and logic in (0, 1):
++                    monitor = (await self.driver.wire.read_registers(0x0B03, 1))[0]
++                    level = (int(monitor) >> 5) & 1
++                    active = (level == 1) if logic == 1 else (level == 0)
++                    await self._watch_estop(active)
++            except asyncio.CancelledError:
++                raise
++            except Exception:
++                pass
++            # 急停锁存/按下期间最快；运动中次之；空闲时降低总线占用。
++            await asyncio.sleep(.03 if (self.estop_latched or self.estop_active)
++                                else (.05 if self.mode else .2))
++
+     def snapshot(self):
+         data=dict(self.sample)
+         data['eeprom_check']=self.driver.eeprom_status()
+@@ -929,6 +1068,7 @@ class Controller:
+             target_height=None if self.target_cm is None else self.target_cm/self.config.travel_cm*100,
+             speeds=speeds,applied_speed_pr_s=self.applied_speed,command_speed_cm_s=self.config.cm(self.applied_speed),
+             position_trusted=self.trusted,zero_pulse=self.zero,armed=self.armed,pending_stop=self.pending_stop,
++            estop_latched=self.estop_latched,estop_active=self.estop_active,
+             intent_id=self.intent,epoch=self.epoch,faults=[x for x in (self.fault,self.storage_error) if x],
+             travel_height_cm=self.config.travel_cm,base_height_cm=self.config.base_cm,
+             soft_lower_cm=self.config.soft_lower_cm,soft_upper_cm=self.config.soft_upper_cm,
+diff --git a/lab/driver.py b/lab/driver.py
+index 4f7aee7..d709708 100755
+--- a/lab/driver.py
++++ b/lab/driver.py
+@@ -351,6 +351,13 @@ class Driver:
+         value['alarm_text'] = value['alarm']['text']
+         di3=await self._read_words(0x0306,2)
+         value['di3_function'],value['di3_logic']=di3
++        di6=await self._read_words(0x030C,2)
++        value['di6_function'],value['di6_logic']=di6
++        # DI6 = FunIN.34 紧急停机（硬件急停按钮）
++        value['estop_active'] = bool(
++            value['di6_function'] == 34
++            and value['di6_logic'] in (0, 1)
++            and di_input_active(value['di_monitor'], 5, value['di6_logic']))
+         value['home_attained'] = bool(value['status_word'] & 8)
+         value['upper_limit'] = value['di4_function'] == 14 and di_input_active(value['di_monitor'], 3, value['di4_logic'])
+         value['lower_limit'] = value['di5_function'] == 15 and di_input_active(value['di_monitor'], 4, value['di5_logic'])
+@@ -822,6 +829,21 @@ class Driver:
+         await self.jog_command(65, checkpoint)
+         self.jog_running=False
+ 
++    async def clear_motion_commands(self, checkpoint=lambda:None):
++        """急停后清空运动指令，确保恢复使能后不会续走。
++
++        清两处：总线控制字 P0D-08（256 停止 -> 0 复位）、
++        JOG 命令 P0D-11（65 撤销使能/方向）。
++        """
++        await self.wire.write_register(0x0D08, 256)
++        checkpoint()
++        await self.wire.write_register(0x0D08, 0)
++        checkpoint()
++        await self.jog_command(65, checkpoint)
++        self.jog_running=False
++        self.jog_context=False
++        self.jog_enable_epoch=None
++
+     async def speed(self, mode, speed):
+         if mode == 'pv':
+             return await self.jog_speed(speed)
+diff --git a/lab/readiness.py b/lab/readiness.py
+index e6cab66..45b803e 100755
+--- a/lab/readiness.py
++++ b/lab/readiness.py
+@@ -23,6 +23,7 @@ def build_readiness(service, client):
+     pending = bool(data.get('pending_stop'))
+     moving = bool(getattr(ctrl, 'mode', None))
+     armed = bool(data.get('armed'))
++    estop = bool(data.get('estop_latched') or data.get('estop_active'))
+     trusted = bool(data.get('position_trusted'))
+     alarm = data.get('alarm', {})
+     code = alarm.get('code', 0)
+@@ -68,6 +69,9 @@ def build_readiness(service, client):
+     check('units', '驱动/配置换算一致', unit_ok,
+           '连接后和运动前读取每转指令数、编码器及电子齿轮；数值一致不等于已核实机械导程或实际生效。')
+     check('armed', '设备检查通过', armed, '点击“检查 / 恢复”；通过预检后才允许启动。')
++    check('estop', '急停未触发', not estop,
++          '设备已紧急停止：请恢复急停开关，点击“复位设备”，再“检查 / 恢复”。'
++          if estop else '急停未触发。')
+     check('reference', '位置参考可信', trusted, '仅PP定位需要可信参考；基础点动无需回零。')
+     check('pp_speed', 'PP速度非零', pp_ok, 'PP速度为0时不启动定位；修改PP速度并保存。')
+     check('pv_speed', '点动速度非零', pv_ok, '点动速度以cm/s保存，按机械比例换算整数rpm写0x4604。')
+@@ -111,6 +115,8 @@ def build_readiness(service, client):
+         summary = '设备正在运动（非本后端任务）'
+         steps.append('当前仅观察反馈，不自动停止或撤销位置参考；需要控制时由你明确发起操作。')
+     else:
++        if estop:
++            steps.insert(0, '设备已紧急停止：请恢复急停开关，点击“复位设备”，再“检查 / 恢复”。')
+         if not eeprom_ok:
+             steps.append('人工核实 P0C-13；值为0后再重新检查，不要反复点击故障复位。')
+         if not valid_di:
+diff --git a/lab/transport.py b/lab/transport.py
+index 441d47e..63bccdf 100755
+--- a/lab/transport.py
++++ b/lab/transport.py
+@@ -221,6 +221,9 @@ class Simulator:
+             di &= ~(1 << 4)
+         if self.physical >= self.upper_switch-1:
+             di &= ~(1 << 3)
++        # 测试用：estop_low=True 模拟 DI6 被拉到 0V（低电平有效 = 急停按下）
++        if getattr(self, 'estop_low', False):
++            di &= ~(1 << 5)
+         # Observed hardware input-monitor behavior under forced DI.
+         self.regs[0x0B03] = self.regs[0x0D12] if self.regs[0x0D11] in (1,3) else di
+ 
+diff --git a/tests/test_estop_di6.py b/tests/test_estop_di6.py
+new file mode 100644
+index 0000000..eceb68e
+--- /dev/null
++++ b/tests/test_estop_di6.py
+@@ -0,0 +1,80 @@
++import os
++import tempfile
++import unittest
++import uuid
++from pathlib import Path
++
++from lab.model import Config, LabError
++from lab.service import Service
++
++
++class EstopDi6Tests(unittest.IsolatedAsyncioTestCase):
++    """DI6(FunIN.34) 硬件急停：锁存、清空运动指令、恢复后不得续走。"""
++
++    async def asyncSetUp(self):
++        self.state_file = str(Path(tempfile.gettempdir()) / ('estop_%s.json' % uuid.uuid4().hex))
++        self.s = Service(Config(mode='sim', home_enable_hold_s=0, home_disable_hold_s=0,
++                                state_file=self.state_file,
++                                poll_s=.02, deadman_s=.15, stop_timeout_s=.12))
++        self.c = self.s.controller
++        self.s.connected = True
++        self.s.connection_state = 'connected'
++        self.sim = self.s.transport
++        self.sim.inject('physical_cm', 5)
++        self.sim.regs[0x030C] = 34      # P03-12 = 34 紧急停机
++        self.sim.regs[0x030D] = 0       # P03-13 = 0 低电平有效
++        self.sim.estop_low = False      # 常开按钮未按下
++        await self.c.arm()
++
++    async def asyncTearDown(self):
++        await self.s.close()
++        try:
++            os.remove(self.state_file)
++        except OSError:
++            pass
++
++    async def test_estop_clears_commands_and_blocks_resume(self):
++        self.c.speeds['pv'] = self.c.config.units.rpm_to_cm_s(60)
++        await self.c.command(dict(action='up', intent_id='h1'))
++        self.assertEqual(self.sim.motion, 'up')
++
++        # 拍下急停
++        self.sim.estop_low = True
++        await self.c.observe()
++        self.assertTrue(self.c.estop_latched)
++        self.assertTrue(self.c.estop_active)
++        self.assertFalse(self.c.armed)
++        await self.c._confirm_stop()
++        self.assertIsNone(self.sim.motion)
++        self.assertEqual(self.sim.regs[0x0D08], 0)   # 控制字清零
++        self.assertEqual(self.sim.regs[0x0D0B], 65)  # JOG 指令撤销
++
++        # 恢复急停开关：仍锁存、不允许动作
++        self.sim.estop_low = False
++        await self.c.observe()
++        self.assertTrue(self.c.estop_latched)
++        self.assertIsNone(self.sim.motion)
++        with self.assertRaises(LabError):
++            await self.c.command(dict(action='up', intent_id='h2'))
++        with self.assertRaises(LabError):
++            await self.c.arm()
++
++        # 点击“复位设备”后仍需“检查 / 恢复”才允许动作
++        await self.c.reset_estop()
++        self.assertFalse(self.c.estop_latched)
++        await self.c.arm()
++        await self.c.command(dict(action='up', intent_id='h3'))
++        self.assertEqual(self.sim.motion, 'up')
++
++    async def test_estop_while_idle_latches(self):
++        await self.c.observe()
++        self.sim.estop_low = True
++        await self.c.observe()
++        self.assertTrue(self.c.estop_latched)
++        self.assertFalse(self.c.armed)
++        with self.assertRaises(LabError):
++            await self.c.arm()
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/web/app.js b/web/app.js
+index 6ac68f1..cce3399 100755
+--- a/web/app.js
++++ b/web/app.js
+@@ -54,6 +54,15 @@ document.querySelectorAll('[data-jog]').forEach(b=>bindHold(b,b.dataset.jog));
+ click('arm',async()=>{if(connection.mode==='real'&&!await ask('检查 / 恢复前确认','即将检查驱动参数；检查本身不启动运动。请确认现场可随时停止设备，再继续。'))return;await api('/api/arm',{hardware_confirmed:true});notify('检查通过。按上方恢复指引继续。');});
+ click('stop',async()=>{releaseAll(false);const result=await control({action:'stop'});const d=result.status?.details||result.payload?.state;notify(d?.pending_stop?(d.stop_notice||'停止请求已提交，正在等待静止及收尾。'):d?.stop_confirmation==='feedback'?'全局停止已发送并确认静止。':'停止请求已处理，请核对实际反馈。');});
+ click('estop',async()=>{releaseAll(false);settleConfirmation(false);pendingFrame=null;$('writeConfirm').hidden=true;await control({action:'estop'});notify('软件急停已锁定。排查原因后点“检查 / 恢复”；位置未可信时还需回零。');});
++$('estopResetBtn').addEventListener('click',async()=>{
++  const btn=$('estopResetBtn');btn.disabled=true;$('estopError').textContent='';
++  try{
++    // 复位同时再下发一次软件急停并清指令，确保松开急停开关后不会续走。
++    await control({action:'reset_estop'});
++    notify('已复位。请恢复急停开关后点击“检查 / 恢复”。');
++  }catch(e){$('estopError').textContent='复位失败：'+e.message;}
++  finally{btn.disabled=false;refreshReadiness();}
++});
+ click('home',async()=>{if(baseline())throw new Error('冻结基线不支持回零');if(connection.mode==='real'&&!await ask('模式17回零','将向负限位寻找并反向脱离。已确认方向、限位、HOME速度和行程安全？'))return;await control({action:'home',confirm_homing:true});notify('正在回零。请观察回零阶段、限位和位置反馈。');});
+ function operatorMessage(result){
+   const d=result.status?.details||result.payload?.state||{},r=d.operator_result;
+@@ -104,8 +113,7 @@ function renderPositioning(value){
+ function render(value){
+   // Device status and connection arrive in the same SSE snapshot; render them together.
+   if(value.connection)renderConnection(value.connection);
+-  live=value.status;const d=live.details||{},check=d.eeprom_check;
+-  $('min').dataset.tip=`收拢至设定高度 ${number(d.soft_lower_cm??config.soft_lower_cm,'cm')}。`;
++  live=value.status;const d=live.details||{},check=d.eeprom_check;  $('min').dataset.tip=`收拢至设定高度 ${number(d.soft_lower_cm??config.soft_lower_cm,'cm')}。`;
+   $('max').dataset.tip=`展开至设定高度 ${number(d.soft_upper_cm??config.soft_upper_cm,'cm')}。`;
+   if(live.online&&d.di4_function===14&&d.di5_function===15&&[0,1].includes(d.di4_logic)&&[0,1].includes(d.di5_logic)&&d.upper_limit===false&&d.lower_limit===false&&lastNotice.includes('物理限位禁止该方向'))notify('');
+   if(lastNotice.startsWith('正在回零')&&!['starting','homing'].includes(d.home_status))notify('');
+@@ -128,8 +136,18 @@ function render(value){
+   renderPositioning(d.positioning);
+   renderConversion(d.unit_verification);
+   renderForceInputs(d.force_inputs);
++  renderEstop(d);
+   applyConnectionState();
+ }
++function renderEstop(d){
++  const active=!!d.estop_active,latched=!!d.estop_latched,modal=$('estopModal');
++  modal.hidden=!(active||latched);
++  if(modal.hidden){$('estopError').textContent='';return;}
++  $('estopHint').textContent=active
++    ?'急停开关仍处于按下状态：请先恢复急停开关，再点击“复位设备”，然后点击“检查 / 恢复”以启用设备。'
++    :'运动指令已清空（速度/位置指令均已复位）。点击“复位设备”解除锁定，再“检查 / 恢复”后才会重新动作。';
++  $('estopResetBtn').disabled=!connection.connected;
++}
+ function renderForceInputs(value){
+   const v=value||{},fresh=connection.connected&&v.fresh,req=v.requested||{};
+   for(const [suffix,address,key] of [['17','3345','selection'],['18','3346','given']]){
+diff --git a/web/index.html b/web/index.html
+index 6a153e6..87264fb 100755
+--- a/web/index.html
++++ b/web/index.html
+@@ -26,6 +26,15 @@
+ </main>
+ <section id="configPanel" class="config-panel" hidden aria-label="调试参数"><div class="heading"><h2>调试参数</h2><button id="closeConfig">关闭</button></div><fieldset><legend>网络串口服务器 · TCP透传</legend><p id="connectionCurrent" class="muted"></p><div class="connection-grid"><label>IP / 主机名<input id="connectionHost" aria-label="串口服务器IP或主机名"></label><label>TCP端口<input id="connectionPort" type="number" aria-label="串口服务器TCP端口"></label><label>从站地址<input id="connectionSlave" type="number" aria-label="驱动器从站地址"></label><label>超时（秒）<input id="connectionTimeout" type="number" step="0.1" aria-label="通信超时秒"></label></div><button id="saveConnection">保存连接参数</button><p id="connectionNotice" class="muted">保存仅更新下次连接参数，不切换当前连接。断开后点“连接”生效，无需重启。波特率、校验位和停止位在串口服务器端配置。</p></fieldset><p class="muted">速度上下限 Pr/s；高度 cm；PP加减速度 cm/s²。</p><fieldset><legend>模式17回零参数</legend><div class="connection-grid"><label>搜索速度 · P10-36（cm/s）<input id="home_speed_cm_s" type="number" min="0" step="any" placeholder="沿用驱动器当前值" data-tip="第一段搜索负限位的速度。保存后在下次回零准备阶段写入并读回。"></label><label>爬行／查询速度 · P10-38（cm/s）<input id="home_creep_speed_cm_s" type="number" min="0" step="any" placeholder="沿用驱动器当前值"></label><label>回零加减速度 · P10-40（cm/s²）<input id="home_acceleration_cm_s2" type="number" min="0" step="any" placeholder="沿用驱动器当前值" data-tip="手册定义为回零加减速度，不是加速时间。"></label></div><p class="muted">留空沿用驱动器值；保存不写设备，下次回零生效。</p></fieldset><textarea id="config" spellcheck="false" aria-label="调试参数JSON"></textarea><button id="saveConfig">保存调试参数</button></section>
+ <div id="confirmPanel" class="confirm-panel" hidden role="dialog" aria-modal="false" aria-label="操作确认"><strong id="confirmTitle"></strong><p id="confirmText"></p><div class="row"><button id="confirmYes">确认执行</button><button id="confirmNo">取消</button></div></div>
++<div id="estopModal" class="estop-modal" hidden role="alertdialog" aria-modal="true" aria-labelledby="estopTitle" aria-describedby="estopText">
++  <div class="estop-card">
++    <h2 id="estopTitle">设备已紧急停止</h2>
++    <p id="estopText">设备已紧急停止，请恢复急停开关，点击“复位设备”，再点击“检查 / 恢复”以启用设备。</p>
++    <p id="estopHint" class="muted"></p>
++    <p id="estopError" class="estop-error" role="alert"></p>
++    <button id="estopResetBtn">复位设备</button>
++  </div>
++</div>
+ <div id="tooltip" role="tooltip" hidden></div><script src="/log-buffer.js"></script><script src="/app.js"></script></body></html>
+ 
+ 
+diff --git a/web/style.css b/web/style.css
+index a19fe31..ef10ff7 100755
+--- a/web/style.css
++++ b/web/style.css
+@@ -15,3 +15,11 @@ header{height:42px;min-height:42px;flex-wrap:nowrap;padding:5px 10px;gap:8px}hea
+ @media(max-width:1000px){main{grid-template-columns:250px minmax(0,1fr) 220px;gap:6px;padding:6px}.controls,.registers,.bus{min-width:0;flex:none}.controls button{font-size:11px;padding:5px 6px}.controls .row{gap:4px}.controls .jog button{font-size:10px}.controls .jog{gap:4px}.registers th,.registers td{font-size:10px;padding:4px}.registers td small{font-size:9px}.registers .heading h2{font-size:11px}.registers #registerFilter{max-width:120px}.registers .heading button{padding:5px 6px;font-size:11px}.registers th:nth-child(1){width:21%}.registers th:nth-child(2){width:27%}.registers th:nth-child(3){width:9%}.registers th:nth-child(4){width:20%}.registers th:nth-child(5){width:23%}.metrics{grid-template-columns:minmax(90px,1fr) minmax(90px,1fr) minmax(90px,1fr) minmax(220px,1.7fr)}.metrics strong{font-size:20px}header{gap:6px}.status-line{gap:10px}#guideSummary{max-width:220px}.manual-body .row #endManual{margin-left:0}.log-heading{flex-wrap:wrap}.log-heading a{font-size:10px}.state-block{font-size:10px}}
+ @media(max-width:680px){header{height:72px;min-height:72px;flex-wrap:wrap}.connection-toolbar{order:5;flex-basis:100%}.overview{height:83px;min-height:83px}.metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.state-block{grid-column:1/-1;display:flex;border:0;padding:0;gap:10px}.metrics strong{font-size:18px}.guidance{height:88px;min-height:88px;max-height:88px;grid-template-rows:36px 20px 18px}.guidance-main{grid-template-columns:minmax(0,1fr) auto}#guideSteps{grid-column:1/-1;grid-row:2;max-height:14px}#guideSummary{max-width:none}#guideActions{grid-column:2;grid-row:1}.guidance-main{grid-template-rows:18px 14px}main{grid-template-columns:minmax(140px,.8fr) minmax(0,1.2fr);grid-template-rows:minmax(0,1fr) minmax(120px,.65fr)}.controls{grid-row:1/-1}.registers{grid-row:1;grid-column:2}.bus{grid-row:2;grid-column:2}.bus .manual-body{max-height:70%}.config-panel{top:249px}.status-line{font-size:9px}.registers .heading{flex-wrap:wrap}.registers #registerFilter{flex-basis:70px}}
+ .conditions{scrollbar-width:none}.conditions::-webkit-scrollbar{display:none}
++
++/* 硬件急停（DI6）弹窗 */
++.estop-modal{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;background:#0009}
++.estop-card{width:min(430px,90vw);padding:20px;background:#1a2f3b;border:2px solid #c45d61;border-radius:10px;box-shadow:0 14px 70px #000b}
++.estop-card h2{margin:0 0 10px;font-size:18px;color:#ff9b92}
++.estop-card p{line-height:1.7;color:#d7e6ee;margin:0 0 12px}
++.estop-card .estop-error{color:#ffb3a5;font-size:12px;min-height:16px;margin:0 0 10px}
++.estop-card button{width:100%;padding:10px;background:#8f3035;border-color:#c45d61;font-size:15px;font-weight:600}

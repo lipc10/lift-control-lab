@@ -351,6 +351,13 @@ class Driver:
         value['alarm_text'] = value['alarm']['text']
         di3=await self._read_words(0x0306,2)
         value['di3_function'],value['di3_logic']=di3
+        di6=await self._read_words(0x030C,2)
+        value['di6_function'],value['di6_logic']=di6
+        # DI6 = FunIN.34 紧急停机（硬件急停按钮）
+        value['estop_active'] = bool(
+            value['di6_function'] == 34
+            and value['di6_logic'] in (0, 1)
+            and di_input_active(value['di_monitor'], 5, value['di6_logic']))
         value['home_attained'] = bool(value['status_word'] & 8)
         value['upper_limit'] = value['di4_function'] == 14 and di_input_active(value['di_monitor'], 3, value['di4_logic'])
         value['lower_limit'] = value['di5_function'] == 15 and di_input_active(value['di_monitor'], 4, value['di5_logic'])
@@ -821,6 +828,21 @@ class Driver:
         checkpoint()
         await self.jog_command(65, checkpoint)
         self.jog_running=False
+
+    async def clear_motion_commands(self, checkpoint=lambda:None):
+        """急停后清空运动指令，确保恢复使能后不会续走。
+
+        清两处：总线控制字 P0D-08（256 停止 -> 0 复位）、
+        JOG 命令 P0D-11（65 撤销使能/方向）。
+        """
+        await self.wire.write_register(0x0D08, 256)
+        checkpoint()
+        await self.wire.write_register(0x0D08, 0)
+        checkpoint()
+        await self.jog_command(65, checkpoint)
+        self.jog_running=False
+        self.jog_context=False
+        self.jog_enable_epoch=None
 
     async def speed(self, mode, speed):
         if mode == 'pv':
