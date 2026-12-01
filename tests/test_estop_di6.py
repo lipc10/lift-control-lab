@@ -47,7 +47,7 @@ class EstopDi6Tests(unittest.IsolatedAsyncioTestCase):
         await self.c._confirm_stop()
         self.assertIsNone(self.sim.motion)
         self.assertEqual(self.sim.regs[0x0D08], 0)   # 控制字清零
-        self.assertEqual(self.sim.regs[0x0D0B], 65)  # JOG 指令撤销
+        self.assertEqual(self.sim.regs[0x0D0B], 1)   # 停止方向但保留 JOG 使能（外部按钮仍可用）
 
         # 恢复急停开关：仍锁存、不允许动作
         self.sim.estop_low = False

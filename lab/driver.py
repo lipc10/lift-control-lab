@@ -815,7 +815,9 @@ class Driver:
             checkpoint()
             keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
             try:
-                await self.jog_command(65 if emergency or not keep_enabled else 1, checkpoint)
+                # 急停也写 1（停止方向、保留 JOG 使能）：写 65 会连带关掉
+                # DI1/DI2 的硬件点动通道。
+                await self.jog_command(1 if (emergency or keep_enabled) else 65, checkpoint)
                 self.jog_running=False
             except Exception as exc:
                 errors.append(exc)
@@ -833,13 +835,17 @@ class Driver:
         """急停后清空运动指令，确保恢复使能后不会续走。
 
         清两处：总线控制字 P0D-08（256 停止 -> 0 复位）、
-        JOG 命令 P0D-11（65 撤销使能/方向）。
+        JOG 命令 P0D-11 写 1（停止方向但**保留 JOG 使能**）。
+
+        注意：不能写 65。65 是“撤销 JOG 使能”，而 DI1/DI2 的
+        FunIN.18/19 JOGCMD 与 P0D-11 共用同一套 JOG 状态机，
+        写 65 会让外部按钮彻底失效（急停后按上升/下降无反应）。
         """
         await self.wire.write_register(0x0D08, 256)
         checkpoint()
         await self.wire.write_register(0x0D08, 0)
         checkpoint()
-        await self.jog_command(65, checkpoint)
+        await self.jog_command(1, checkpoint)
         self.jog_running=False
         self.jog_context=False
         self.jog_enable_epoch=None

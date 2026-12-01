@@ -258,7 +258,7 @@ index b91d64f..626042e 100755
              travel_height_cm=self.config.travel_cm,base_height_cm=self.config.base_cm,
              soft_lower_cm=self.config.soft_lower_cm,soft_upper_cm=self.config.soft_upper_cm,
 diff --git a/lab/driver.py b/lab/driver.py
-index 4f7aee7..d709708 100755
+index 4f7aee7..9e99aea 100755
 --- a/lab/driver.py
 +++ b/lab/driver.py
 @@ -351,6 +351,13 @@ class Driver:
@@ -275,7 +275,18 @@ index 4f7aee7..d709708 100755
          value['home_attained'] = bool(value['status_word'] & 8)
          value['upper_limit'] = value['di4_function'] == 14 and di_input_active(value['di_monitor'], 3, value['di4_logic'])
          value['lower_limit'] = value['di5_function'] == 15 and di_input_active(value['di_monitor'], 4, value['di5_logic'])
-@@ -822,6 +829,21 @@ class Driver:
+@@ -808,7 +815,9 @@ class Driver:
+             checkpoint()
+             keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
+             try:
+-                await self.jog_command(65 if emergency or not keep_enabled else 1, checkpoint)
++                # 急停也写 1（停止方向、保留 JOG 使能）：写 65 会连带关掉
++                # DI1/DI2 的硬件点动通道。
++                await self.jog_command(1 if (emergency or keep_enabled) else 65, checkpoint)
+                 self.jog_running=False
+             except Exception as exc:
+                 errors.append(exc)
+@@ -822,6 +831,25 @@ class Driver:
          await self.jog_command(65, checkpoint)
          self.jog_running=False
  
@@ -283,13 +294,17 @@ index 4f7aee7..d709708 100755
 +        """急停后清空运动指令，确保恢复使能后不会续走。
 +
 +        清两处：总线控制字 P0D-08（256 停止 -> 0 复位）、
-+        JOG 命令 P0D-11（65 撤销使能/方向）。
++        JOG 命令 P0D-11 写 1（停止方向但**保留 JOG 使能**）。
++
++        注意：不能写 65。65 是“撤销 JOG 使能”，而 DI1/DI2 的
++        FunIN.18/19 JOGCMD 与 P0D-11 共用同一套 JOG 状态机，
++        写 65 会让外部按钮彻底失效（急停后按上升/下降无反应）。
 +        """
 +        await self.wire.write_register(0x0D08, 256)
 +        checkpoint()
 +        await self.wire.write_register(0x0D08, 0)
 +        checkpoint()
-+        await self.jog_command(65, checkpoint)
++        await self.jog_command(1, checkpoint)
 +        self.jog_running=False
 +        self.jog_context=False
 +        self.jog_enable_epoch=None
@@ -344,7 +359,7 @@ index 441d47e..63bccdf 100755
  
 diff --git a/tests/test_estop_di6.py b/tests/test_estop_di6.py
 new file mode 100644
-index 0000000..eceb68e
+index 0000000..c3f0d4c
 --- /dev/null
 +++ b/tests/test_estop_di6.py
 @@ -0,0 +1,80 @@
@@ -397,7 +412,7 @@ index 0000000..eceb68e
 +        await self.c._confirm_stop()
 +        self.assertIsNone(self.sim.motion)
 +        self.assertEqual(self.sim.regs[0x0D08], 0)   # 控制字清零
-+        self.assertEqual(self.sim.regs[0x0D0B], 65)  # JOG 指令撤销
++        self.assertEqual(self.sim.regs[0x0D0B], 1)   # 停止方向但保留 JOG 使能（外部按钮仍可用）
 +
 +        # 恢复急停开关：仍锁存、不允许动作
 +        self.sim.estop_low = False
@@ -428,6 +443,30 @@ index 0000000..eceb68e
 +
 +if __name__ == '__main__':
 +    unittest.main()
+diff --git a/tests/test_jog_ack_flow.py b/tests/test_jog_ack_flow.py
+index a34905b..e4a0fd4 100644
+--- a/tests/test_jog_ack_flow.py
++++ b/tests/test_jog_ack_flow.py
+@@ -30,7 +30,7 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
+         return await self.c.command(dict(action=direction,intent_id=token))
+ 
+     async def test_global_stop_always_sends_bus_stop_and_cancels_jog(self):
+-        for action,value,jog_value in (('stop',256,1),('estop',512,65)):
++        for action,value,jog_value in (('stop',256,1),('estop',512,1)):
+             await self.c.arm()
+             await self.jog(token=action)
+             self.s.trace.clear()
+@@ -156,7 +156,9 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
+         self.assertEqual(self.sim.motion,'down')
+         await self.c.command(dict(action='estop',intent_id='old'))
+         self.assertFalse(self.c.armed)
+-        self.assertFalse(self.sim.enabled)
++        # 急停写 P0D-11=1：停止方向但保留 JOG 使能（DI1/DI2 外部按钮仍可用）
++        self.assertIsNone(self.sim.motion)
++        self.assertEqual([v for a,v in self.writes() if a==0x0D0B][-1],1)
+ 
+     async def test_direction_change_while_running_uses_stop_ack_only(self):
+         await self.jog('up','old')
 diff --git a/web/app.js b/web/app.js
 index 6ac68f1..cce3399 100755
 --- a/web/app.js

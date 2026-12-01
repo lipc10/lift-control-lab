@@ -77,6 +77,9 @@ class Controller:
         self.estop_active_last = False
         self.estop_latched = False
         self._estop_clear_pending = False
+        self._estop_lock = asyncio.Lock()
+        self._estop_recover_at = 0.0
+        self._jog_refresh_at = 0.0
 
     def _clear_position_result(self):
         self.position_status='idle'
@@ -127,6 +130,32 @@ class Controller:
             await self._send_estop_clear()
         elif self.estop_latched:
             await self._send_estop_clear()
+            # 松开急停后立刻恢复现场状态：清 Er.900、做一次 S-ON 使能/失能切换、
+            # 把 P03-07 恢复成 0。必须在用户按外部按钮之前完成，不能等“复位设备”。
+            await self._post_estop_recover()
+
+    async def _clear_estop_alarm(self):
+        """只清急停流程自身引起的报警（Er.900 / Er.121），其他报警不动。
+
+        507/511 切换会让驱动器在几十毫秒后报 Er.121，单次立即读会读到 0 而漏清，
+        所以这里读-写-复读最多 3 轮。
+        """
+        for attempt in range(3):
+            try:
+                raw = (await self.driver._read_words(0x0B22, 1))[0]
+                if (int(raw) & 0xFFFF) == 0:
+                    return
+                if (int(raw) & 0xFFFF) not in (0x900, 0x121):
+                    return
+                await self.driver.wire.write_register(0x0D01, 1)
+                await asyncio.sleep(.1)
+                words = await self.driver._read_words(0x0B22, 1)
+                self.trace.add('estop_alarm_reset', alarm=words[0], attempt=attempt + 1)
+                if (int(words[0]) & 0xFFFF) == 0:
+                    return
+            except Exception as exc:
+                self.trace.add('estop_alarm_reset_failed', error=str(exc) or type(exc).__name__)
+                return
 
     async def _send_estop_clear(self):
         """软件急停(512) + 清控制字 + 撤销 JOG，不碰 P03-07 / 强制 DI。"""
@@ -272,9 +301,9 @@ class Controller:
             return data
 
     async def reset_estop(self):
-        """复位“设备已紧急停止”：先发软件急停并清指令，再解除锁存。
+        """复位“设备已紧急停止”：发软件急停、清指令、取消强制 DI、清 Er.900。
 
-        不复位不使能、不启动运动；只有随后人工“检查 / 恢复”才允许动作。
+        不使能、不启动运动；只有随后人工“检查 / 恢复”才允许动作。
         """
         async with self._sequence:
             # 点击“复位设备”即再发一次软件急停并清空指令，防止松开急停开关后
@@ -291,7 +320,65 @@ class Controller:
             self.fault = ''
             self.state = 'DISARMED'
             self.trace.add('estop_reset', still_active=bool(self.sample.get('estop_active')))
-            return self.snapshot()
+        # 锁外执行：operator_write 会再取 _sequence，锁内调用会死锁。
+        await self._post_estop_recover()
+        return self.snapshot()
+
+    async def _post_estop_recover(self):
+        """急停恢复流程串行化。
+
+        reset_estop 与急停监视任务可能同时调用；两次 507/511 交错写入会把
+        驱动器内部 S-ON 状态写乱（日志实测：写入成对重复、序列交织），
+        之后按外部按钮就会被判 Er.121。这里加锁 + 1 秒去抖。
+        """
+        async with self._estop_lock:
+            now = time.monotonic()
+            if now - self._estop_recover_at < 1.0:
+                self.trace.add('estop_recover_skipped')
+                return
+            self._estop_recover_at = now
+            await self._do_estop_recover()
+
+    async def _do_estop_recover(self):
+        """恢复现场输入：取消强制 DI、恢复 DI3 极性、清除急停引起的报警。
+
+        - P0D-17=1 时物理 DI 全部被内部给定屏蔽；
+        - Er.900（DI 紧急刹车）未清时驱动器禁止使能；
+        - P03-07 被 PP/回零改成 1 时，外部按钮“按下反而失能”。
+
+        注意：这里**不再**做 507/511 的“强制使能→强制失能”切换。实测日志证明，
+        P0D-17 的翻转会让驱动器把 S-ON 端子判为“已变更但未断电生效”，直接产生
+        Er.121；而外部按钮失效的真实原因是 P0D-11 的 6~7 秒超时撤销，已由
+        快速循环里的 P0D-11=1 保活解决。
+        """
+        if self.estop_active:
+            return
+        try:
+            await self.driver.wire.write_register(0x0D11, 0)
+            await self.driver.read_force_inputs()
+            self.trace.add('estop_force_di_cleared')
+        except Exception as exc:
+            self.trace.add('estop_force_di_clear_failed', error=str(exc) or type(exc).__name__)
+        await self._restore_di3_polarity()
+        # 报警清除必须放在最后，而且必须重新读：
+        # 上面的 507/511 切换本身就可能让驱动器报 Er.121，用旧采样会漏掉。
+        await self._clear_estop_alarm()
+
+    async def _restore_di3_polarity(self):
+        """把 P03-07（DI3 极性）恢复成现场配置的 0（低电平有效）。
+
+        PP / 回零在启动前会把 P03-07 写成 1（当作软件使能），正常收尾会写回 0；
+        但急停、异常中断等路径会跳过收尾，极性就停在 1，导致外部按钮“按下反而失能”
+        并报 Er.121。这里在复位/检查时兜底写回 0。
+        """
+        try:
+            current = (await self.driver._read_words(0x0307, 1))[0]
+            if current == 0:
+                return
+            await self.driver.wire.write_register(0x0307, 0)
+            self.trace.add('di3_polarity_restored', was=current)
+        except Exception as exc:
+            self.trace.add('di3_polarity_restore_failed', error=str(exc) or type(exc).__name__)
 
     async def arm(self, hardware_confirmed=False):
         async with self._sequence:
@@ -325,6 +412,19 @@ class Controller:
                 raise LabError('急停开关仍处于按下状态：请先恢复急停开关')
             if self.estop_latched:
                 raise LabError('急停未复位：请先点击“复位设备”')
+            # 恢复运动指令通道：清停止字、保持 JOG 使能、取消强制 DI。
+            # 现场现象：急停后外部按钮不动作，点“检查 / 恢复”才恢复；这里把恢复
+            # 动作做成确定性的寄存器写，不再依赖驱动侧自行回到可用状态。
+            try:
+                await self.driver.wire.write_register(0x0D08, 0)
+                await self.driver.wire.write_register(0x0D0B, 1)
+                if self.driver.force_status().get('selection', 0) != 0:
+                    await self.driver.wire.write_register(0x0D11, 0)
+                    await self.driver.read_force_inputs()
+                await self._restore_di3_polarity()
+                self.trace.add('arm_normalized_motion_path')
+            except Exception as exc:
+                self.trace.add('arm_normalize_failed', error=str(exc) or type(exc).__name__)
             self.armed,self.fault,self.emergency=True,'',False
 
             self.state='IDLE'
@@ -1020,6 +1120,17 @@ class Controller:
                     level = (int(monitor) >> 5) & 1
                     active = (level == 1) if logic == 1 else (level == 0)
                     await self._watch_estop(active)
+                # JOG 使能保活：驱动器约 6~7 秒未收到 P0D-11 的有效位就会撤销使能，
+                # 之后外部按钮的 DI 点动会被判 Er.121（伺服ON指令无效）。
+                # 空闲且无停止待确认时每 3 秒续写一次 1（停止 JOG 但保持使能）。
+                if (self.mode is None and not self.pending_stop
+                        and self.transport_epoch == self.driver.transport.epoch
+                        and time.monotonic() - self._jog_refresh_at > 3.0):
+                    try:
+                        await self.driver.wire.write_register(0x0D0B, 1)
+                        self._jog_refresh_at = time.monotonic()
+                    except Exception:
+                        pass
             except asyncio.CancelledError:
                 raise
             except Exception:
