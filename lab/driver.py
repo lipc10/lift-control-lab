@@ -832,6 +832,21 @@ class Driver:
         await self.jog_command(65, checkpoint)
         self.jog_running=False
 
+    async def cancel_pp_target(self, checkpoint=lambda:None):
+        """把 PP 目标改成当前位置，消掉剩余行程。
+
+        现场现象：急停只能发 256（普通停止，512 会让 PP 报 Er.601），
+        而 256 按减速曲线停车，松开急停后杆仍会继续走 1~2 cm。
+        把目标写成当前位置后，驱动器即使重新使能也没有剩余行程可走。
+
+        只写目标寄存器 0x100E（对应 P10-14），不动模式/速度/使能。
+        """
+        words = await self._read_words(0x0B07, 2)      # 当前位置反馈（双字）
+        checkpoint()
+        current = registers_to_int32_le_word(words)
+        await self._write_int32(0x100E, current)
+        self.transport.trace.add('pp_target_cancelled', position=current)
+
     async def clear_motion_commands(self, checkpoint=lambda:None):
         """急停后清空总线运动指令，确保恢复使能后不会续走。
 

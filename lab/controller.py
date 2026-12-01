@@ -168,6 +168,12 @@ class Controller:
             await self.driver.stop(False, lambda: None, global_stop=True)
         except Exception as exc:
             self.trace.add('estop_stop_failed', error=str(exc) or type(exc).__name__)
+        # 目标改成当前位置：256 是减速停车，不消掉剩余行程的话松开急停
+        # 杆会继续上行 1~2 cm（实测 1.73 cm / 3.3 s）。
+        try:
+            await self.driver.cancel_pp_target()
+        except Exception as exc:
+            self.trace.add('estop_cancel_target_failed', error=str(exc) or type(exc).__name__)
         try:
             await self.driver.clear_motion_commands()
             self._estop_clear_pending = False
