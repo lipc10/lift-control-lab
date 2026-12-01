@@ -815,7 +815,7 @@ class Driver:
             checkpoint()
             # 急停时**不写 P0D-11**：现场实测表明写 1 或 65 都会让驱动器挂起
             # JOG 使能请求，之后外部按钮被判 Er.121。停总线用 P0D-08 已足够。
-            if not emergency:
+            if not (emergency or global_stop):
                 keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
                 try:
                     await self.jog_command(1 if keep_enabled else 65, checkpoint)

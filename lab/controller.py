@@ -157,9 +157,15 @@ class Controller:
                 return
 
     async def _send_estop_clear(self):
-        """软件急停(512) + 清控制字 + 撤销 JOG，不碰 P03-07 / 强制 DI。"""
+        """停止总线运动 + 清控制字，不写 P0D-11、不碰强制 DI。
+
+        用 **256（普通停止）而不是 512（运动急停）**：现场实测在 PP 运动中
+        写 512 会让驱动器报 Er.601（回原点失败），进而被判“失参考”，
+        界面上的位置参考被清空；写 256 不产生该报警。
+        DI6 本身已让驱动器零速停机并锁位，这里只做总线侧收尾。
+        """
         try:
-            await self.driver.stop(True, lambda: None, global_stop=True)
+            await self.driver.stop(False, lambda: None, global_stop=True)
         except Exception as exc:
             self.trace.add('estop_stop_failed', error=str(exc) or type(exc).__name__)
         try:
@@ -439,10 +445,12 @@ class Controller:
                     raise MotionCancelled('旧停止请求已被新手动指令或控制意图取消')
             try:
                 if self._stop_sent_epoch!=issued:
+                    # 一律写 256（普通停止）：PP 运动中写 512 会让驱动器报
+                    # Er.601（回原点失败）并被判失参考。DI6 已由硬件完成急停。
                     if self._global_stop:
-                        await self.driver.stop(self.emergency, checkpoint, global_stop=True)
+                        await self.driver.stop(False, checkpoint, global_stop=True)
                     else:
-                        await self.driver.stop(self.emergency, checkpoint)
+                        await self.driver.stop(False, checkpoint)
                     checkpoint()
                     self._stop_sent_epoch=issued
                     self.stop_notice='停止指令已应答，正在等待减速停止及失能收尾'
