@@ -462,7 +462,7 @@ index 315c253..34a689f 100755
          code, encoding = verified_aliases[raw], 'field_observed_alias'
      elif raw in aliases:
 diff --git a/lab/controller.py b/lab/controller.py
-index b91d64f..1660658 100755
+index b91d64f..d759dbd 100755
 --- a/lab/controller.py
 +++ b/lab/controller.py
 @@ -72,6 +72,13 @@ class Controller:
@@ -489,7 +489,7 @@ index b91d64f..1660658 100755
  
      def _write_guard(self):
          issued = self.epoch
-@@ -101,6 +109,79 @@ class Controller:
+@@ -101,6 +109,85 @@ class Controller:
          if epoch != self.epoch:
              raise MotionCancelled('启动已被停止或新控制意图取消')
  
@@ -541,9 +541,15 @@ index b91d64f..1660658 100755
 +                return
 +
 +    async def _send_estop_clear(self):
-+        """软件急停(512) + 清控制字 + 撤销 JOG，不碰 P03-07 / 强制 DI。"""
++        """停止总线运动 + 清控制字，不写 P0D-11、不碰强制 DI。
++
++        用 **256（普通停止）而不是 512（运动急停）**：现场实测在 PP 运动中
++        写 512 会让驱动器报 Er.601（回原点失败），进而被判“失参考”，
++        界面上的位置参考被清空；写 256 不产生该报警。
++        DI6 本身已让驱动器零速停机并锁位，这里只做总线侧收尾。
++        """
 +        try:
-+            await self.driver.stop(True, lambda: None, global_stop=True)
++            await self.driver.stop(False, lambda: None, global_stop=True)
 +        except Exception as exc:
 +            self.trace.add('estop_stop_failed', error=str(exc) or type(exc).__name__)
 +        try:
@@ -569,7 +575,7 @@ index b91d64f..1660658 100755
      def _retire_intent(self):
          if self.intent:
              self.closed.append(self.intent)
-@@ -185,6 +266,7 @@ class Controller:
+@@ -185,6 +272,7 @@ class Controller:
          async with self._sample_lock:
              data = await self.driver.sample()
              now = time.monotonic()
@@ -577,7 +583,7 @@ index b91d64f..1660658 100755
              connection = self.driver.transport.epoch
              if connection != self.transport_epoch:
                  self.transport_epoch = connection
-@@ -217,10 +299,94 @@ class Controller:
+@@ -217,10 +305,94 @@ class Controller:
              self.sample,self.sample_at=data,now
              return data
  
@@ -672,7 +678,7 @@ index b91d64f..1660658 100755
              self.armed=False
              self.epoch+=1
              issued=self.epoch
-@@ -241,6 +407,22 @@ class Controller:
+@@ -241,6 +413,22 @@ class Controller:
              await self.observe()
              if issued!=self.epoch or self.pending_stop:
                  raise LabError('允许控制已被停止/连接变化取消')
@@ -695,7 +701,21 @@ index b91d64f..1660658 100755
              self.armed,self.fault,self.emergency=True,'',False
  
              self.state='IDLE'
-@@ -267,16 +449,34 @@ class Controller:
+@@ -257,26 +445,46 @@ class Controller:
+                     raise MotionCancelled('旧停止请求已被新手动指令或控制意图取消')
+             try:
+                 if self._stop_sent_epoch!=issued:
++                    # 一律写 256（普通停止）：PP 运动中写 512 会让驱动器报
++                    # Er.601（回原点失败）并被判失参考。DI6 已由硬件完成急停。
+                     if self._global_stop:
+-                        await self.driver.stop(self.emergency, checkpoint, global_stop=True)
++                        await self.driver.stop(False, checkpoint, global_stop=True)
+                     else:
+-                        await self.driver.stop(self.emergency, checkpoint)
++                        await self.driver.stop(False, checkpoint)
+                     checkpoint()
+                     self._stop_sent_epoch=issued
+                     self.stop_notice='停止指令已应答，正在等待减速停止及失能收尾'
              except MotionCancelled:
                  return not self.pending_stop
              ack_only=self.driver.jog_context and not self._global_stop and self.sample.get('alarm_code')!=0x601
@@ -732,7 +752,7 @@ index b91d64f..1660658 100755
                  try:
                      cleaned=await self.driver.release_bus_enable(checkpoint)
                      checkpoint()
-@@ -308,6 +508,14 @@ class Controller:
+@@ -308,6 +516,14 @@ class Controller:
              self.mode=self.direction=self.target_cm=None
              self.applied_speed=0
              self.stop_at=time.monotonic()
@@ -747,7 +767,7 @@ index b91d64f..1660658 100755
              self.state='FAULT' if self.fault else ('IDLE' if self.armed else 'DISARMED')
              self.trace.add('stop_acknowledged' if ack_only else 'stop_confirmed')
              return True
-@@ -583,6 +791,8 @@ class Controller:
+@@ -583,6 +799,8 @@ class Controller:
  
      async def command(self, command):
          action=command.get('action')
@@ -756,7 +776,7 @@ index b91d64f..1660658 100755
          if action in ('servo_p03_enable','servo_p03_disable'):
              return await self.operator_write(action,0x0307,1 if action=='servo_p03_enable' else 0,0x0307)
          if action in ('servo_enable','servo_disable'):
-@@ -847,6 +1057,13 @@ class Controller:
+@@ -847,6 +1065,13 @@ class Controller:
                      await self._monitor_home(data)
                  elif self.state=='MOVING':
                      await self._monitor_motion(data)
@@ -770,7 +790,7 @@ index b91d64f..1660658 100755
                  if not self.pending_stop and not getattr(self,'manual_active',False) and not self._sequence.locked():
                      async with self._sequence:
                          issued=self.epoch
-@@ -889,6 +1106,26 @@ class Controller:
+@@ -889,6 +1114,26 @@ class Controller:
                          self._stop_wait_error(exc)
              await asyncio.sleep(.05)
  
@@ -797,7 +817,7 @@ index b91d64f..1660658 100755
      def snapshot(self):
          data=dict(self.sample)
          data['eeprom_check']=self.driver.eeprom_status()
-@@ -929,6 +1166,7 @@ class Controller:
+@@ -929,6 +1174,7 @@ class Controller:
              target_height=None if self.target_cm is None else self.target_cm/self.config.travel_cm*100,
              speeds=speeds,applied_speed_pr_s=self.applied_speed,command_speed_cm_s=self.config.cm(self.applied_speed),
              position_trusted=self.trusted,zero_pulse=self.zero,armed=self.armed,pending_stop=self.pending_stop,
@@ -806,7 +826,7 @@ index b91d64f..1660658 100755
              travel_height_cm=self.config.travel_cm,base_height_cm=self.config.base_cm,
              soft_lower_cm=self.config.soft_lower_cm,soft_upper_cm=self.config.soft_upper_cm,
 diff --git a/lab/driver.py b/lab/driver.py
-index 4f7aee7..2cc7c40 100755
+index 4f7aee7..176d3ea 100755
 --- a/lab/driver.py
 +++ b/lab/driver.py
 @@ -351,6 +351,13 @@ class Driver:
@@ -835,7 +855,7 @@ index 4f7aee7..2cc7c40 100755
 -                errors.append(exc)
 +            # 急停时**不写 P0D-11**：现场实测表明写 1 或 65 都会让驱动器挂起
 +            # JOG 使能请求，之后外部按钮被判 Er.121。停总线用 P0D-08 已足够。
-+            if not emergency:
++            if not (emergency or global_stop):
 +                keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
 +                try:
 +                    await self.jog_command(1 if keep_enabled else 65, checkpoint)
