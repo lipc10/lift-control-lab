@@ -411,12 +411,11 @@ class Controller:
                 raise LabError('急停开关仍处于按下状态：请先恢复急停开关')
             if self.estop_latched:
                 raise LabError('急停未复位：请先点击“复位设备”')
-            # 恢复运动指令通道：清停止字、保持 JOG 使能、取消强制 DI。
-            # 现场现象：急停后外部按钮不动作，点“检查 / 恢复”才恢复；这里把恢复
-            # 动作做成确定性的寄存器写，不再依赖驱动侧自行回到可用状态。
+            # 恢复运动指令通道：清停止字、取消强制 DI。
+            # **不写 P0D-11**：实测任何一次写入都会让驱动器挂起 JOG 使能请求，
+            # 之后按外部按钮被判 Er.121（现场第 5 步复现）。
             try:
                 await self.driver.wire.write_register(0x0D08, 0)
-                await self.driver.wire.write_register(0x0D0B, 1)
                 if self.driver.force_status().get('selection', 0) != 0:
                     await self.driver.wire.write_register(0x0D11, 0)
                     await self.driver.read_force_inputs()
