@@ -30,14 +30,19 @@ class JogAckFlowTests(unittest.IsolatedAsyncioTestCase):
         return await self.c.command(dict(action=direction,intent_id=token))
 
     async def test_global_stop_always_sends_bus_stop_and_cancels_jog(self):
-        for action,value,jog_value in (('stop',256,1),('estop',512,1)):
+        for action,value,jog_value in (('stop',256,1),('estop',512,None)):
             await self.c.arm()
             await self.jog(token=action)
             self.s.trace.clear()
             result=await self.c.command({'action':action})
             self.assertIn((0x0D08,value),self.writes())
-            self.assertIn((0x0D0B,jog_value),self.writes())
-            self.assertLess(self.writes().index((0x0D08,value)),self.writes().index((0x0D0B,jog_value)))
+            if jog_value is None:
+                # 急停不写 P0D-11：写 1/65 会让驱动器挂起 JOG 使能请求，
+                # 之后外部按钮被判 Er.121。
+                self.assertNotIn(0x0D0B,[a for a,v in self.writes()])
+            else:
+                self.assertIn((0x0D0B,jog_value),self.writes())
+                self.assertLess(self.writes().index((0x0D08,value)),self.writes().index((0x0D0B,jog_value)))
             self.assertEqual(result['details']['stop_confirmation'],'feedback')
             self.assertIsNone(self.c.intent)
             self.assertIsNone(self.sim.motion)

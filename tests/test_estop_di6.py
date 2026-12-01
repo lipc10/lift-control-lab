@@ -33,12 +33,18 @@ class EstopDi6Tests(unittest.IsolatedAsyncioTestCase):
         except OSError:
             pass
 
+    def writes(self):
+        frames = [bytes.fromhex(x['frame']) for x in self.s.trace.items if x['kind'] == 'tx']
+        return [(int.from_bytes(f[2:4], 'big'), int.from_bytes(f[4:6], 'big'))
+                for f in frames if f[1] == 6]
+
     async def test_estop_clears_commands_and_blocks_resume(self):
         self.c.speeds['pv'] = self.c.config.units.rpm_to_cm_s(60)
         await self.c.command(dict(action='up', intent_id='h1'))
         self.assertEqual(self.sim.motion, 'up')
 
         # 拍下急停
+        self.s.trace.clear()
         self.sim.estop_low = True
         await self.c.observe()
         self.assertTrue(self.c.estop_latched)
@@ -47,7 +53,9 @@ class EstopDi6Tests(unittest.IsolatedAsyncioTestCase):
         await self.c._confirm_stop()
         self.assertIsNone(self.sim.motion)
         self.assertEqual(self.sim.regs[0x0D08], 0)   # 控制字清零
-        self.assertEqual(self.sim.regs[0x0D0B], 1)   # 停止方向但保留 JOG 使能（外部按钮仍可用）
+        # P0D-11 不再被写入：实测写 1/65 都会让驱动器挂起 JOG 使能请求，
+        # 导致外部按钮被判 Er.121；急停只清总线控制字。
+        self.assertNotIn(0x0D0B, [a for a, v in self.writes()])
 
         # 恢复急停开关：仍锁存、不允许动作
         self.sim.estop_low = False

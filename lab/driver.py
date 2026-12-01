@@ -813,14 +813,15 @@ class Driver:
                 errors.append(exc)
         if self.jog_context:
             checkpoint()
-            keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
-            try:
-                # 急停也写 1（停止方向、保留 JOG 使能）：写 65 会连带关掉
-                # DI1/DI2 的硬件点动通道。
-                await self.jog_command(1 if (emergency or keep_enabled) else 65, checkpoint)
-                self.jog_running=False
-            except Exception as exc:
-                errors.append(exc)
+            # 急停时**不写 P0D-11**：现场实测表明写 1 或 65 都会让驱动器挂起
+            # JOG 使能请求，之后外部按钮被判 Er.121。停总线用 P0D-08 已足够。
+            if not emergency:
+                keep_enabled=self.jog_running or self.jog_enable_epoch==self.transport.epoch
+                try:
+                    await self.jog_command(1 if keep_enabled else 65, checkpoint)
+                except Exception as exc:
+                    errors.append(exc)
+            self.jog_running=False
         if errors:
             raise errors[0]
 
@@ -832,20 +833,20 @@ class Driver:
         self.jog_running=False
 
     async def clear_motion_commands(self, checkpoint=lambda:None):
-        """急停后清空运动指令，确保恢复使能后不会续走。
+        """急停后清空总线运动指令，确保恢复使能后不会续走。
 
-        清两处：总线控制字 P0D-08（256 停止 -> 0 复位）、
-        JOG 命令 P0D-11 写 1（停止方向但**保留 JOG 使能**）。
+        只写 P0D-08（256 停止 -> 0 复位）。
 
-        注意：不能写 65。65 是“撤销 JOG 使能”，而 DI1/DI2 的
-        FunIN.18/19 JOGCMD 与 P0D-11 共用同一套 JOG 状态机，
-        写 65 会让外部按钮彻底失效（急停后按上升/下降无反应）。
+        **不写 P0D-11**：现场实测（同一台驱动器、同一接线）证明，
+        工具一旦往 P0D-11 写值（无论是 1 还是 65），驱动器就会挂起一个
+        “JOG 使能请求”，此后按外部按钮时 S-ON 与方向同时到达，会被判
+        Er.121 伺服ON指令无效；不写 P0D-11 的版本按钮完全正常。
+        P0D-11 读回始终是 0，说明驱动器本就不需要这条请求。
         """
         await self.wire.write_register(0x0D08, 256)
         checkpoint()
         await self.wire.write_register(0x0D08, 0)
         checkpoint()
-        await self.jog_command(1, checkpoint)
         self.jog_running=False
         self.jog_context=False
         self.jog_enable_epoch=None

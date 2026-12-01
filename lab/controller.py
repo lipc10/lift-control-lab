@@ -79,7 +79,6 @@ class Controller:
         self._estop_clear_pending = False
         self._estop_lock = asyncio.Lock()
         self._estop_recover_at = 0.0
-        self._jog_refresh_at = 0.0
 
     def _clear_position_result(self):
         self.position_status='idle'
@@ -1120,17 +1119,6 @@ class Controller:
                     level = (int(monitor) >> 5) & 1
                     active = (level == 1) if logic == 1 else (level == 0)
                     await self._watch_estop(active)
-                # JOG 使能保活：驱动器约 6~7 秒未收到 P0D-11 的有效位就会撤销使能，
-                # 之后外部按钮的 DI 点动会被判 Er.121（伺服ON指令无效）。
-                # 空闲且无停止待确认时每 3 秒续写一次 1（停止 JOG 但保持使能）。
-                if (self.mode is None and not self.pending_stop
-                        and self.transport_epoch == self.driver.transport.epoch
-                        and time.monotonic() - self._jog_refresh_at > 3.0):
-                    try:
-                        await self.driver.wire.write_register(0x0D0B, 1)
-                        self._jog_refresh_at = time.monotonic()
-                    except Exception:
-                        pass
             except asyncio.CancelledError:
                 raise
             except Exception:
